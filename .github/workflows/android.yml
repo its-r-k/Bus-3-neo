@@ -9,6 +9,9 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
+permissions:
+  contents: write   # only used to publish the APK to the apk-downloads branch
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
@@ -49,3 +52,18 @@ jobs:
         with:
           name: Budslink-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      # Easy phone download: keep the newest APK on the apk-downloads branch
+      # (https://github.com/<owner>/Bus-3-neo/raw/apk-downloads/Budslink-debug.apk).
+      - name: Publish APK to apk-downloads branch
+        if: github.event_name != 'pull_request'
+        run: |
+          set -e
+          mkdir -p /tmp/out && cp android/app/build/outputs/apk/debug/app-debug.apk /tmp/out/Budslink-debug.apk
+          cd /tmp/out
+          git init -q
+          git checkout -q -b apk-downloads
+          printf 'Built from %s (%s)\n' "${GITHUB_SHA}" "${GITHUB_REF_NAME}" > BUILD.txt
+          git add .
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -qm "APK from ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" apk-downloads

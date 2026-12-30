@@ -27,7 +27,9 @@ setting, but the app never calls Gemini, so the key is no longer built into the 
 ## Android APK
 
 The **Build Android APK** workflow builds a debug APK on every push to `main` and on pull
-requests. Open the run in the *Actions* tab and download **Budslink-Android-APK**.
+requests. Open the run in the *Actions* tab and download **Budslink-Android-APK**. Runs on `main`
+(and manual runs) also put it on the `apk-downloads` branch, so on the phone you can open
+`https://github.com/its-r-k/Bus-3-neo/raw/apk-downloads/Budslink-debug.apk`.
 
 To build it yourself (JDK 21 and the Android SDK needed):
 
