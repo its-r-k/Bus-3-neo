@@ -33,12 +33,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Protocol tests
+        run: npm test
+
       - name: Build Web App
         run: npm run build
 
       - name: Initialize Capacitor Android
         run: |
           npx cap add android
+          node scripts/patch-android.mjs   # adds the native Bluetooth bridge
           npx cap sync android
 
       - name: Build APK
@@ -59,7 +63,9 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           set -e
+          VERSION=$(node -p "require('./package.json').version")
           mkdir -p /tmp/out && cp android/app/build/outputs/apk/debug/app-debug.apk /tmp/out/Budslink-debug.apk
+          cp /tmp/out/Budslink-debug.apk "/tmp/out/Budslink-${VERSION}-debug.apk"
           cd /tmp/out
           git init -q
           git checkout -q -b apk-downloads

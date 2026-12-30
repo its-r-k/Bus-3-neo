@@ -3,505 +3,751 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
-import { 
-  Bluetooth, 
-  BluetoothOff, 
-  Battery, 
-  Volume2, 
-  Wind, 
-  Mic2, 
-  Sliders, 
-  Settings as SettingsIcon, 
-  Zap, 
-  ShieldCheck,
-  Disc,
-  Info,
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Battery,
+  BatteryCharging,
+  Bluetooth,
+  BluetoothOff,
+  ChevronLeft,
   ChevronRight,
-  Maximize2,
+  Copy,
+  FlaskConical,
+  Gamepad2,
   Headphones,
-  X,
-  BellRing,
   Radar,
-  AlertCircle
+  RefreshCw,
+  ShieldCheck,
+  Sliders,
+  Speaker,
+  Trash2,
+  Volume2,
+  Wind,
+  AlertTriangle,
+  ExternalLink,
+  Send,
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
+import { Bridge, isNative, uuidLabel, type BondedDevice, type BleScanResult } from './bt/bridge';
+import { DeviceController, type Cell, type DeviceState } from './bt/controller';
+import { detect } from './bt/detect';
+import { clearLog, getLog, logText, onLog, log } from './bt/log';
+import { RfcommLink } from './bt/link';
+import { fromHex } from './bt/hex';
+import * as oppo from './bt/oppo';
+import * as sc from './bt/soundcore';
+import { dumpGatt, ensureGattLog, probeChannels, probeRfcomm, refreshUuids, type ProbeResult } from './bt/probe';
 
-// --- Types ---
+const ACCENT = '#00FFD1';
 
-type AncMode = 'noise-cancellation' | 'normal' | 'transparency';
-type EqPreset = 'bass-boost' | 'balanced' | 'bright';
+// ------------------------------------------------------------------ small pieces
 
-interface BatteryState {
-  left: number;
-  right: number;
-  case: number;
-}
-
-// --- Saved settings ---
-
-const STORAGE_KEY = 'budslink-settings-v1';
-
-interface SavedSettings {
-  ancMode: AncMode;
-  eqPreset: EqPreset;
-  isGameMode: boolean;
-  isForceAnc: boolean;
-}
-
-const DEFAULT_SETTINGS: SavedSettings = {
-  ancMode: 'normal',
-  eqPreset: 'balanced',
-  isGameMode: false,
-  isForceAnc: false,
-};
-
-function loadSettings(): SavedSettings {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
-  } catch {
-    return DEFAULT_SETTINGS;
-  }
-}
-
-// --- Components ---
-
-const BatteryIndicator = ({ label, value, icon: Icon }: { label: string, value: number, icon: any }) => (
-  <div className="flex flex-col items-center gap-2 p-3 bg-white/5 rounded-2xl border border-white/10 flex-1">
-    <div className="flex items-center justify-between w-full px-1">
-      <span className="text-[10px] uppercase tracking-widest text-zinc-500 font-mono">{label}</span>
-      <Icon className="w-3 h-3 text-zinc-400" />
-    </div>
-    <div className="relative w-full h-1 bg-zinc-800 rounded-full overflow-hidden mt-1">
-      <motion.div 
-        initial={{ width: 0 }}
-        animate={{ width: `${value}%` }}
-        className={`absolute inset-0 rounded-full ${value < 20 ? 'bg-red-500' : 'bg-emerald-500'}`}
-      />
-    </div>
-    <span className="text-sm font-mono font-medium text-white">{value}%</span>
-  </div>
+const Card = ({ title, children, right }: { title?: string; children: React.ReactNode; right?: React.ReactNode }) => (
+  <section className="bg-white/5 backdrop-blur-xl border border-white/10 p-5 rounded-[2rem]">
+    {(title || right) && (
+      <div className="flex items-center justify-between mb-4">
+        {title && <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest">{title}</h3>}
+        {right}
+      </div>
+    )}
+    {children}
+  </section>
 );
 
-const AncButton = ({ mode, currentMode, onClick, label, icon: Icon, activeColor = '#00FFD1' }: { 
-  mode: AncMode, 
-  currentMode: AncMode, 
-  onClick: (mode: AncMode) => void, 
-  label: string, 
-  icon: any,
-  activeColor?: string
-}) => {
-  const isActive = currentMode === mode;
-  return (
-    <button 
-      type="button"
-      aria-pressed={isActive}
-      onClick={() => onClick(mode)}
-      className={`w-full flex flex-col items-center justify-center gap-3 p-4 rounded-3xl transition-all duration-300 flex-1 border focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#00FFD1] ${
-        isActive 
-          ? `bg-[${activeColor}] border-[${activeColor}] text-black shadow-[0_0_20px_rgba(0,255,209,0.3)]` 
-          : 'bg-white/5 border-white/5 text-slate-400 hover:bg-white/10'
-      }`}
-      style={isActive ? { backgroundColor: activeColor, borderColor: activeColor } : {}}
-    >
-      <Icon aria-hidden="true" className={`w-6 h-6 ${isActive ? 'text-black' : 'text-slate-300'}`} />
-      <span className="text-[10px] uppercase font-bold tracking-tighter">{label}</span>
-    </button>
-  );
+const Pill = ({ children, tone = 'slate' }: { children: React.ReactNode; tone?: 'slate' | 'green' | 'amber' | 'red' }) => {
+  const c = {
+    slate: 'bg-white/10 text-slate-300',
+    green: 'bg-emerald-500/15 text-emerald-300',
+    amber: 'bg-amber-500/15 text-amber-300',
+    red: 'bg-red-500/15 text-red-300',
+  }[tone];
+  return <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${c}`}>{children}</span>;
 };
 
-const FeatureToggle = ({ label, sublabel, icon: Icon, active, onClick }: { label: string, sublabel?: string, icon: any, active: boolean, onClick: () => void }) => (
-  <button 
+function BatteryTile({ label, cell }: { label: string; cell: Cell | null }) {
+  const v = cell?.level ?? null;
+  return (
+    <div className="flex-1 p-3 bg-black/20 rounded-2xl border border-white/10 flex flex-col gap-2 min-w-[5.5rem]">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] uppercase tracking-widest text-slate-500 font-bold">{label}</span>
+        {cell?.charging ? <BatteryCharging className="w-4 h-4 text-emerald-400" /> : <Battery className="w-4 h-4 text-slate-500" />}
+      </div>
+      <span className="text-2xl font-mono font-bold">{v === null ? '–' : `${v}%`}</span>
+      <div className="h-1 bg-zinc-800 rounded-full overflow-hidden">
+        <motion.div initial={{ width: 0 }} animate={{ width: `${v ?? 0}%` }} className={`h-full ${v !== null && v < 20 ? 'bg-red-500' : 'bg-emerald-500'}`} />
+      </div>
+    </div>
+  );
+}
+
+interface BtnProps {
+  children: React.ReactNode;
+  onClick?: () => void;
+  active?: boolean;
+  disabled?: boolean;
+  small?: boolean;
+}
+
+const Btn: React.FC<BtnProps> = ({ children, onClick, active, disabled, small }) => (
+  <button
     type="button"
-    role="switch"
-    aria-checked={active}
     onClick={onClick}
-    className="flex items-center justify-between p-4 bg-white/5 rounded-2xl border border-white/10 w-full group hover:bg-white/10 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#00FFD1]"
+    disabled={disabled}
+    aria-pressed={active}
+    className={`${small ? 'px-3 py-2 text-xs' : 'px-4 py-3 text-sm'} rounded-2xl border font-semibold transition-colors disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#00FFD1] ${
+      active ? 'text-black border-transparent' : 'bg-white/5 border-white/10 text-slate-200 hover:bg-white/10'
+    }`}
+    style={active ? { backgroundColor: ACCENT } : undefined}
   >
-    <div className="flex items-center gap-4 text-left">
-      <div className={`p-2 rounded-xl transition-colors ${active ? 'bg-[#00FFD1]/20 text-[#00FFD1]' : 'bg-slate-800 text-slate-500'}`}>
-        <Icon className="w-5 h-5" />
-      </div>
-      <div>
-        <p className="text-sm font-medium text-slate-200">{label}</p>
-        {sublabel && <p className="text-[10px] text-slate-500 uppercase tracking-tight">{sublabel}</p>}
-      </div>
-    </div>
-    <div className={`w-10 h-5 rounded-full relative transition-colors ${active ? 'bg-[#00FFD1]' : 'bg-slate-700'}`}>
-      <motion.div 
-        animate={{ x: active ? 22 : 2 }}
-        className="absolute top-1 left-0 w-3 h-3 bg-white rounded-full shadow-sm"
-      />
-    </div>
+    {children}
   </button>
 );
 
-export default function App() {
-  const [isConnected, setIsConnected] = useState(false);
-  const [saved] = useState(loadSettings);
-  const [ancMode, setAncMode] = useState<AncMode>(saved.ancMode);
-  const [eqPreset, setEqPreset] = useState<EqPreset>(saved.eqPreset);
-  // Demo values: this build has no Bluetooth link to the buds yet.
-  const [battery] = useState<BatteryState>({ left: 85, right: 82, case: 100 });
-  const [isGameMode, setIsGameMode] = useState(saved.isGameMode);
-  const [isForceAnc, setIsForceAnc] = useState(saved.isForceAnc);
-  const [isFindingBuds, setIsFindingBuds] = useState(false);
-  const [playingSound, setPlayingSound] = useState<'none' | 'left' | 'right' | 'both'>('none');
-  const [signalStrength, setSignalStrength] = useState(75);
-
-  // Remember the user's choices between visits.
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ancMode, eqPreset, isGameMode, isForceAnc }));
-    } catch {
-      /* storage may be blocked; settings then last for this visit only */
-    }
-  }, [ancMode, eqPreset, isGameMode, isForceAnc]);
-
-  // Close Find My Buds with the Escape key.
-  useEffect(() => {
-    if (!isFindingBuds) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setIsFindingBuds(false); setPlayingSound('none'); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isFindingBuds]);
-
-  // Simulate connection
-  useEffect(() => {
-    const timer = setTimeout(() => setIsConnected(true), 1500);
-    return () => clearTimeout(timer);
-  }, []);
-
-  useEffect(() => {
-    if (isFindingBuds) {
-      const interval = setInterval(() => {
-        setSignalStrength(prev => {
-          const change = (Math.random() - 0.5) * 15;
-          return Math.min(Math.max(prev + change, 10), 100);
-        });
-      }, 1000);
-      return () => clearInterval(interval);
-    }
-  }, [isFindingBuds]);
-
+function Toggle({ label, sub, on, onChange, icon: Icon }: { label: string; sub?: string; on: boolean; onChange: (v: boolean) => void; icon: any }) {
   return (
-    <div className="min-h-screen bg-[#05070A] text-slate-100 font-sans selection:bg-[#00FFD1]/30 relative overflow-x-hidden">
-      {/* Immersive Background */}
-      <div className="fixed inset-0 bg-[radial-gradient(circle_at_50%_40%,_#0F2027_0%,_#05070A_70%)] pointer-events-none z-0" />
-      
-      <div className="max-w-7xl mx-auto min-h-screen flex flex-col relative z-10">
-        
-        {/* Header */}
-        <header className="p-8 lg:px-12 lg:pt-10 flex items-center justify-between">
-          <div className="flex flex-col">
-            <h1 className="text-2xl font-bold tracking-tight text-white">REALME BUDS <span className="text-[#00FFD1]">NEO 3</span></h1>
-            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500 font-bold" aria-live="polite">
-              {isConnected ? 'Connected • Firmware v2.1.4' : 'Searching…'} <span className="ml-2 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 normal-case tracking-normal">Demo data</span>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      onClick={() => onChange(!on)}
+      className="w-full flex items-center justify-between p-4 bg-black/20 rounded-2xl border border-white/10"
+    >
+      <span className="flex items-center gap-3 text-left">
+        <Icon className={`w-5 h-5 ${on ? 'text-[#00FFD1]' : 'text-slate-500'}`} />
+        <span>
+          <span className="block text-sm font-medium text-slate-200">{label}</span>
+          {sub && <span className="block text-[11px] text-slate-500">{sub}</span>}
+        </span>
+      </span>
+      <span className={`w-10 h-5 rounded-full relative ${on ? 'bg-[#00FFD1]' : 'bg-slate-700'}`}>
+        <motion.span animate={{ x: on ? 22 : 2 }} className="absolute top-1 left-0 w-3 h-3 bg-white rounded-full" />
+      </span>
+    </button>
+  );
+}
+
+const noiseIcon = (id: string) => (id === 'off' ? Volume2 : id === 'transparency' ? Wind : ShieldCheck);
+
+// ------------------------------------------------------------------ device panel
+
+interface Actions {
+  setNoise: (id: string) => void;
+  setGame: (on: boolean) => void;
+  setEq: (id: string) => void;
+  find: (on: boolean) => void;
+  refresh: () => void;
+  openApp: (pkg: string) => void;
+}
+
+function DevicePanel({ s, a }: { s: DeviceState; a: Actions }) {
+  const hasBuds = s.left || s.right;
+  const androidOnly = !hasBuds && !s.case;
+  const statusTone = s.status === 'connected' ? 'green' : s.status === 'connecting' ? 'slate' : s.status === 'error' || s.status === 'closed' ? 'red' : 'amber';
+  return (
+    <div className="space-y-5">
+      <Card>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-white">{s.name}</h2>
+            <p className="text-xs text-slate-400 mt-1">
+              {s.detection.label}
+              {s.modelVerified ? ` · ${s.modelName}` : ''}
+              {s.firmware ? ` · firmware ${s.firmware}` : ''}
             </p>
+            <div className="flex flex-wrap gap-2 mt-2">
+              <Pill tone={statusTone}>{s.status === 'limited' ? 'Basic mode' : s.status}</Pill>
+              {s.detection.protocol !== 'none' && <Pill tone={s.modelVerified ? 'green' : 'amber'}>{s.modelVerified ? 'Model verified' : 'Generic profile'}</Pill>}
+              {s.productId && <Pill>ID {s.productId}</Pill>}
+            </div>
           </div>
-          <div className="flex items-center gap-4">
-            <div className="hidden sm:flex px-4 py-2 bg-white/5 border border-white/10 rounded-full items-center gap-3">
-              <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-[#00FFD1] animate-pulse shadow-[0_0_8px_#00FFD1]' : 'bg-red-500'}`} />
-              <span className="text-[10px] font-bold tracking-wide">LIVE STATUS</span>
-            </div>
-            <button type="button" aria-label={isConnected ? 'Bluetooth connected' : 'Bluetooth not connected'} className="p-2.5 bg-white/5 rounded-full border border-white/10 hover:bg-white/10 transition-all hover:scale-110">
-              {isConnected ? <Bluetooth className="w-5 h-5 text-[#00FFD1]" /> : <BluetoothOff className="w-5 h-5 text-slate-500" />}
-            </button>
+          <button type="button" aria-label="Refresh" onClick={a.refresh} className="p-2.5 bg-white/5 rounded-full border border-white/10">
+            <RefreshCw className="w-4 h-4 text-slate-300" />
+          </button>
+        </div>
+        {s.message && <p className="text-xs text-slate-400 mt-3 leading-relaxed">{s.message}</p>}
+        {s.status === 'limited' && s.vendorApps.length > 0 && (
+          <div className="flex flex-wrap gap-2 mt-3">
+            {s.vendorApps.map((v) => (
+              <Btn small key={v.pkg} onClick={() => a.openApp(v.pkg)}>
+                <span className="flex items-center gap-1">
+                  <ExternalLink className="w-3 h-3" /> Force-stop {v.name}
+                </span>
+              </Btn>
+            ))}
           </div>
-        </header>
-
-        <main className="flex-1 px-8 lg:px-12 flex flex-col">
-          {!isConnected ? (
-            <div className="flex flex-col items-center justify-center h-[70vh] text-center gap-8">
-              <motion.div 
-                animate={{ scale: [1, 1.1, 1], opacity: [0.5, 1, 0.5] }}
-                transition={{ duration: 2, repeat: Infinity }}
-                className="w-40 h-40 rounded-full border-2 border-[#00FFD1]/20 flex items-center justify-center"
-              >
-                <Bluetooth className="w-16 h-16 text-[#00FFD1]" />
-              </motion.div>
-              <div>
-                <h2 className="text-2xl font-bold mb-3">Searching for Buds...</h2>
-                <p className="text-sm text-slate-500 max-w-xs mx-auto">Ensure your Realme Buds are in pairing mode to begin your immersive experience.</p>
-              </div>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 py-8 flex-1">
-              {/* Left Column: Noise Control & Gaming */}
-              <div className="lg:col-span-3 space-y-8 order-2 lg:order-1">
-                <section className="bg-white/5 backdrop-blur-xl border border-white/10 p-7 rounded-[2.5rem] shadow-2xl">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6">Noise Control</h3>
-                  <div className="space-y-4">
-                    <AncButton 
-                      mode="noise-cancellation" 
-                      currentMode={ancMode} 
-                      onClick={setAncMode} 
-                      label="Noise Canc." 
-                      icon={ShieldCheck} 
-                    />
-                    <AncButton 
-                      mode="transparency" 
-                      currentMode={ancMode} 
-                      onClick={setAncMode} 
-                      label="Transparent" 
-                      icon={Wind} 
-                    />
-                    <AncButton 
-                      mode="normal" 
-                      currentMode={ancMode} 
-                      onClick={setAncMode} 
-                      label="Off" 
-                      icon={Volume2} 
-                    />
-                  </div>
-                </section>
-
-                <section className="bg-white/5 backdrop-blur-xl border border-white/10 p-7 rounded-[2.5rem]">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6">Enhanced Rules</h3>
-                  <div className="space-y-4">
-                    <FeatureToggle 
-                      label="Gaming Mode" 
-                      sublabel="88ms Low Latency"
-                      icon={Zap} 
-                      active={isGameMode} 
-                      onClick={() => setIsGameMode(!isGameMode)} 
-                    />
-                    <FeatureToggle 
-                      label="Force ANC" 
-                      sublabel="Consistent Cancellation"
-                      icon={Maximize2} 
-                      active={isForceAnc} 
-                      onClick={() => setIsForceAnc(!isForceAnc)} 
-                    />
-                  </div>
-                </section>
-              </div>
-
-              {/* Center Column: Visuals & Battery */}
-              <div className="lg:col-span-6 flex flex-col items-center justify-center relative order-1 lg:order-2 py-12 lg:py-0">
-                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[30rem] h-[30rem] bg-[#00FFD1]/5 rounded-full blur-[100px] pointer-events-none" />
-                
-                <div className="flex gap-12 lg:gap-20 items-end mb-16">
-                  {/* Left Bud */}
-                  <div className="text-center group">
-                    <motion.div 
-                      whileHover={{ y: -5 }}
-                      className="w-24 h-36 lg:w-32 lg:h-44 bg-gradient-to-b from-slate-200 to-slate-400 rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.5)] border-4 border-slate-400/20 flex flex-col items-center justify-center p-1"
-                    >
-                       <Headphones className="w-12 h-12 text-slate-800 opacity-40" />
-                       <div className="mt-4 flex flex-col">
-                         <span className="text-xs font-bold text-slate-800">L</span>
-                         <div className="w-8 h-1 bg-slate-800/20 rounded-full overflow-hidden mt-2">
-                            <div className="h-full bg-slate-800" style={{ width: `${battery.left}%` }} />
-                         </div>
-                       </div>
-                    </motion.div>
-                    <div className="mt-6">
-                      <p className="text-3xl font-bold font-mono tracking-tighter">{battery.left}%</p>
-                      <p className="text-[10px] text-slate-500 font-bold uppercase tracking-widest">Left Bud</p>
-                    </div>
-                  </div>
-
-                  {/* Right Bud */}
-                  <div className="text-center group">
-                    <motion.div 
-                      whileHover={{ y: -5 }}
-                      className="w-24 h-36 lg:w-32 lg:h-44 bg-gradient-to-b from-slate-200 to-slate-400 rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.5)] border-4 border-slate-400/20 flex flex-col items-center justify-center p-1"
-                    >
-                       <Headphones className="w-12 h-12 text-slate-800 opacity-40 rotate-y-180" />
-                       <div className="mt-4 flex flex-col">
-                         <span className="text-xs font-bold text-slate-800">R</span>
-                         <div className="w-8 h-1 bg-slate-800/20 rounded-full overflow-hidden mt-2">
-                            <div className="h-full bg-slate-800" style={{ width: `${battery.right}%` }} />
-                         </div>
-                       </div>
-                    </motion.div>
-                    <div className="mt-6">
-                      <p className="text-3xl font-bold font-mono tracking-tighter">{battery.right}%</p>
-                      <p className="text-[10px] text-slate-500 font-bold uppercase tracking-widest">Right Bud</p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="px-10 py-4 bg-white/5 backdrop-blur-md rounded-3xl border border-white/10 flex items-center gap-8 shadow-xl">
-                  <div className="flex items-center gap-3">
-                    <span className="text-[10px] font-bold text-slate-500 tracking-widest">CASE</span>
-                    <span className="font-mono text-lg font-bold">{battery.case}%</span>
-                  </div>
-                  <div className="w-px h-6 bg-white/10" />
-                  <div className="flex items-center gap-3 text-[#00FFD1]">
-                    <span className="text-[10px] font-bold tracking-widest">STATUS</span>
-                    <span className="text-sm font-semibold italic">{battery.case >= 100 ? 'Fully Charged' : 'Charging'}</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Right Column: Audio & Visualizer */}
-              <div className="lg:col-span-3 space-y-8 order-3">
-                <section className="bg-white/5 backdrop-blur-xl border border-white/10 p-7 rounded-[2.5rem]">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6">Sound Effects</h3>
-                  <div className="grid grid-cols-2 gap-4">
-                    {(['bass-boost', 'balanced', 'bright'] as EqPreset[]).map((preset) => (
-                      <button
-                        type="button"
-                        key={preset}
-                        aria-pressed={eqPreset === preset}
-                        onClick={() => setEqPreset(preset)}
-                        className={`p-5 rounded-2xl border text-center transition-all ${
-                          eqPreset === preset 
-                            ? 'bg-white/10 border-[#00FFD1]/50 text-white shadow-[0_0_15px_rgba(0,255,209,0.15)] scale-105' 
-                            : 'bg-white/5 border-white/5 text-slate-500 hover:bg-white/10'
-                        }`}
-                      >
-                        <p className="text-[10px] font-bold uppercase tracking-tight">{preset.replace('-', ' ')}</p>
-                      </button>
-                    ))}
-                    <button type="button" disabled title="Coming soon" className="p-5 rounded-2xl bg-white/5 border border-white/5 text-slate-500 text-center opacity-50 cursor-not-allowed">
-                      <p className="text-[10px] font-bold uppercase tracking-tight">Custom</p>
-                    </button>
-                  </div>
-                </section>
-
-                <section className="bg-white/5 backdrop-blur-xl border border-white/10 p-7 rounded-[2.5rem] flex-1 min-h-[14rem] flex flex-col">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6">Volume Level</h3>
-                  <div className="flex-1 flex items-end justify-between gap-2.5 pb-2">
-                    {[1, 2, 3, 4, 5, 6, 7].map((i) => {
-                      const isActive = i <= 5;
-                      const height = [25, 45, 75, 100, 90, 50, 35][i-1];
-                      return (
-                        <div 
-                          key={i} 
-                          className={`w-full rounded-full transition-all duration-500 ${
-                            isActive ? 'bg-[#00FFD1] shadow-[0_0_12px_rgba(0,255,209,0.5)]' : 'bg-white/10'
-                          }`}
-                          style={{ height: `${height}%` }}
-                        />
-                      );
-                    })}
-                  </div>
-                  <div className="mt-8 flex justify-between items-center bg-black/20 p-3 rounded-2xl border border-white/5">
-                    <span className="text-2xl font-bold font-mono text-white">72<span className="text-[10px] text-slate-500 ml-1">dB</span></span>
-                    <span className="text-[10px] text-slate-500 font-bold uppercase tracking-widest">Balanced</span>
-                  </div>
-                </section>
-              </div>
-            </div>
-          )}
-        </main>
-
-        {/* Global Navbar */}
-        <footer className="py-10 flex justify-center gap-12 lg:gap-24 relative z-10">
-          <NavButton icon={Sliders} label="Controls" />
-          <NavButton icon={Disc} label="Find My Buds" onClick={() => setIsFindingBuds(true)} pulse />
-          <NavButton icon={Maximize2} label="Update" />
-        </footer>
-      </div>
-
-      {/* Find My Buds Overlay */}
-      <AnimatePresence>
-        {isFindingBuds && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Find My Buds"
-            className="fixed inset-0 z-50 bg-[#05070A]/95 backdrop-blur-2xl flex flex-col pt-12 pb-8 px-8 lg:px-12"
-          >
-            <div className="flex justify-between items-center max-w-7xl mx-auto w-full">
-               <h2 className="text-2xl font-bold tracking-tight text-white flex items-center gap-3">
-                 <Radar className="text-[#00FFD1] w-8 h-8" /> Find My Buds
-               </h2>
-               <button type="button" aria-label="Close Find My Buds" autoFocus onClick={() => { setIsFindingBuds(false); setPlayingSound('none'); }} className="p-3 bg-white/5 rounded-full hover:bg-white/10 transition-colors">
-                 <X className="w-6 h-6 text-slate-400" />
-               </button>
-            </div>
-            
-            <div className="flex-1 flex flex-col lg:flex-row items-center justify-center max-w-7xl mx-auto w-full gap-12 lg:gap-24 relative">
-               {/* Radar Visualization */}
-               <div className="relative w-64 h-64 lg:w-96 lg:h-96 flex items-center justify-center">
-                  <div className="absolute inset-0 bg-[#00FFD1]/5 rounded-full blur-[50px] animate-pulse" />
-                  
-                  {/* Concentric rings */}
-                  {[1, 2, 3].map(ring => (
-                    <motion.div
-                      key={ring}
-                      animate={{ scale: [1, 1.2, 1], opacity: [0.3, 0.1, 0.3] }}
-                      transition={{ duration: 2 * ring, repeat: Infinity }}
-                      className="absolute rounded-full border border-[#00FFD1]/20"
-                      style={{ width: `${ring * 30}%`, height: `${ring * 30}%` }}
-                    />
-                  ))}
-
-                  <div className="z-10 text-center flex flex-col items-center">
-                    <div className="text-5xl font-mono font-bold text-[#00FFD1] mb-2">{Math.round(signalStrength)}%</div>
-                    <span className="text-[10px] tracking-[0.2em] uppercase text-slate-400 font-bold">Signal Strength</span>
-                  </div>
-               </div>
-
-               {/* Controls */}
-               <div className="w-full lg:w-96 space-y-6 flex flex-col min-h-max z-10 relative">
-                  <div className="p-5 bg-red-500/10 border border-red-500/20 rounded-2xl flex items-start gap-4">
-                    <AlertCircle className="w-6 h-6 text-red-500 shrink-0" />
-                    <p className="text-xs text-red-200/80 leading-relaxed font-medium">
-                      <strong className="text-red-400">WARNING:</strong> Remove earbuds from ears before playing the sound. Playing loud sounds while wearing them may cause hearing damage.
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4">
-                    <FindBudButton label="Left Bud" side="left" playing={playingSound === 'left' || playingSound === 'both'} onClick={() => setPlayingSound(playingSound === 'left' ? 'none' : 'left')} />
-                    <FindBudButton label="Right Bud" side="right" playing={playingSound === 'right' || playingSound === 'both'} onClick={() => setPlayingSound(playingSound === 'right' ? 'none' : 'right')} />
-                  </div>
-                  
-                  <button 
-                    onClick={() => setPlayingSound(playingSound === 'both' ? 'none' : 'both')}
-                    className={`w-full py-5 rounded-2xl font-bold uppercase tracking-widest text-xs transition-all ${
-                      playingSound === 'both' 
-                        ? 'bg-red-500 text-white shadow-[0_0_20px_rgba(239,68,68,0.4)]' 
-                        : 'bg-white/5 text-slate-300 border border-white/10 hover:bg-[#00FFD1] hover:text-black hover:border-[#00FFD1]'
-                    }`}
-                  >
-                    {playingSound === 'both' ? 'Stop Sound' : 'Play Both'}
-                  </button>
-               </div>
-            </div>
-          </motion.div>
         )}
-      </AnimatePresence>
+      </Card>
+
+      <Card title="Battery">
+        {androidOnly ? (
+          <div className="flex gap-3">
+            <BatteryTile label="Device" cell={s.androidBattery !== null || s.bleBattery !== null ? { level: s.bleBattery ?? s.androidBattery, charging: false } : null} />
+          </div>
+        ) : (
+          <div className="flex gap-3">
+            {s.left && <BatteryTile label="Left" cell={s.left} />}
+            {s.right && <BatteryTile label="Right" cell={s.right} />}
+            <BatteryTile label="Case" cell={s.case} />
+          </div>
+        )}
+        {androidOnly && s.androidBattery === null && s.bleBattery === null && (
+          <p className="text-[11px] text-slate-500 mt-3">This device hasn't told Android its battery level yet.</p>
+        )}
+        {!androidOnly && s.androidBattery !== null && <p className="text-[11px] text-slate-500 mt-3">Android's own reading: {s.androidBattery}%</p>}
+      </Card>
+
+      {s.noiseModes.length > 0 && (
+        <Card title="Noise control">
+          <div className="grid grid-cols-3 gap-2">
+            {s.noiseModes.map((m) => {
+              const Icon = noiseIcon(m.id);
+              return (
+                <Btn key={m.id} active={s.noise === m.id} onClick={() => a.setNoise(m.id)} disabled={s.status !== 'connected'}>
+                  <span className="flex flex-col items-center gap-1">
+                    <Icon className="w-5 h-5" />
+                    <span className="text-[11px] leading-tight">{m.label}</span>
+                  </span>
+                </Btn>
+              );
+            })}
+          </div>
+        </Card>
+      )}
+
+      {s.detection.protocol === 'oppo' && (
+        <Card title="Modes">
+          <Toggle
+            label="Game mode"
+            sub={s.gameSupported ? 'Low latency for games and video' : 'Not confirmed by the buds yet; tap to try'}
+            icon={Gamepad2}
+            on={!!s.game}
+            onChange={a.setGame}
+          />
+        </Card>
+      )}
+
+      {s.eqPresets.length > 0 && (
+        <Card title="Sound">
+          <div className="grid grid-cols-2 gap-2">
+            {s.eqPresets.map((p) => (
+              <Btn key={p.id} active={s.eq === p.id} onClick={() => a.setEq(p.id)} disabled={s.status !== 'connected'}>
+                {p.label}
+              </Btn>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {s.canFind && (
+        <Card title="Find my buds">
+          <p className="text-[11px] text-amber-300/90 mb-3 flex gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" /> The buds play a loud chime. Take them out of your ears first.
+          </p>
+          <Btn active={s.finding} onClick={() => a.find(!s.finding)} disabled={s.status !== 'connected'}>
+            <span className="flex items-center gap-2">
+              <Radar className="w-4 h-4" /> {s.finding ? 'Stop the chime' : 'Play the chime'}
+            </span>
+          </Btn>
+        </Card>
+      )}
     </div>
   );
 }
 
-function NavButton({ icon: Icon, label, pulse = false, onClick }: { icon: any, label: string, pulse?: boolean, onClick?: () => void }) {
+// ------------------------------------------------------------------ demo for the web build
+
+const AIR7 = oppo.OPPO_MODELS.find((m) => m.name === 'realme Buds Air 7')!;
+
+const DEMO: DeviceState = {
+  address: '00:00:00:00:00:00',
+  name: 'realme Buds Air7 (demo)',
+  detection: detect('realme Buds Air7', []),
+  status: 'connected',
+  message: 'Sample data: Bluetooth works only in the Android app.',
+  modelName: AIR7.name,
+  modelVerified: true,
+  productId: '064812',
+  firmware: null,
+  androidBattery: null,
+  bleBattery: null,
+  left: { level: 80, charging: false },
+  right: { level: 75, charging: false },
+  case: { level: 60, charging: true },
+  noiseModes: AIR7.noise.map((n) => ({ id: n.id, label: n.label })),
+  noise: 'anc-max',
+  gameSupported: true,
+  game: false,
+  eqPresets: AIR7.eq.map((e) => ({ id: String(e.slot), label: e.label })),
+  eq: '0',
+  canFind: true,
+  finding: false,
+  vendorApps: [],
+  updatedAt: Date.now(),
+};
+
+// ------------------------------------------------------------------ devices screen
+
+const AUDIO_CLASS = 0x0400;
+const isAudio = (d: BondedDevice) => d.majorClass === AUDIO_CLASS || detect(d.name, d.uuids).protocol !== 'none';
+
+function DeviceList({ devices, onOpen, onReload }: { devices: BondedDevice[]; onOpen: (d: BondedDevice) => void; onReload: () => void }) {
+  const sorted = [...devices].sort(
+    (a, b) => Number(!!b.connected) - Number(!!a.connected) || Number(isAudio(b)) - Number(isAudio(a)) || (a.name || '').localeCompare(b.name || ''),
+  );
   return (
-    <button type="button" onClick={onClick} className="flex items-center gap-4 text-slate-400 hover:text-[#00FFD1] transition-all group cursor-pointer z-10 w-auto">
-      <div className={`w-12 h-12 rounded-2xl bg-white/5 flex items-center justify-center border border-white/10 group-hover:bg-[#00FFD1]/10 group-hover:border-[#00FFD1]/30 transition-all ${pulse ? 'relative' : ''}`}>
-        {pulse && <div className="absolute inset-0 bg-[#00FFD1]/20 rounded-2xl animate-ping" />}
-        <Icon className="w-5 h-5 group-hover:scale-110 transition-transform" />
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs text-slate-400">Paired devices. Pair new ones in Android's Bluetooth settings first.</p>
+        <div className="flex gap-2 shrink-0">
+          <Btn small onClick={() => void Bridge.openBluetoothSettings()}>Settings</Btn>
+          <Btn small onClick={onReload}>
+            <RefreshCw className="w-3 h-3" />
+          </Btn>
+        </div>
       </div>
-      <span className="text-[10px] font-bold uppercase tracking-[0.2em]">{label}</span>
-    </button>
+      {sorted.length === 0 && <p className="text-sm text-slate-500">No paired devices found.</p>}
+      {sorted.map((d) => {
+        const det = detect(d.name, d.uuids);
+        const Icon = /bar|speaker|flip|charge|boom|stone|go\s?\d|infini|motion/i.test(d.name || '') ? Speaker : Headphones;
+        return (
+          <button
+            type="button"
+            key={d.address}
+            onClick={() => onOpen(d)}
+            className="w-full flex items-center justify-between p-4 bg-white/5 rounded-2xl border border-white/10 text-left hover:bg-white/10"
+          >
+            <span className="flex items-center gap-3">
+              <Icon className={`w-6 h-6 ${d.connected ? 'text-[#00FFD1]' : 'text-slate-500'}`} />
+              <span>
+                <span className="block text-sm font-semibold text-white">{d.alias || d.name || d.address}</span>
+                <span className="block text-[11px] text-slate-500">
+                  {d.connected ? 'Connected' : 'Not connected'} · {det.protocol === 'none' ? `${det.label}, basic` : `${det.label} controls`}
+                  {d.battery >= 0 ? ` · ${d.battery}%` : ''}
+                </span>
+              </span>
+            </span>
+            <ChevronRight className="w-4 h-4 text-slate-500" />
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
-function FindBudButton({ label, side, playing, onClick }: { label: string, side: 'left' | 'right', playing: boolean, onClick: () => void }) {
+// ------------------------------------------------------------------ lab screen
+
+function useLog() {
+  const [, setN] = useState(0);
+  useEffect(() => onLog(() => setN((n) => n + 1)), []);
+  return getLog();
+}
+
+function Lab({ devices, releaseDevice }: { devices: BondedDevice[]; releaseDevice: () => Promise<void> }) {
+  const lines = useLog();
+  const [addr, setAddr] = useState(devices.find((d) => d.connected)?.address ?? devices[0]?.address ?? '');
+  const dev = devices.find((d) => d.address === addr);
+  const [uuids, setUuids] = useState<string[]>([]);
+  const [busy, setBusy] = useState('');
+  const [results, setResults] = useState<ProbeResult[]>([]);
+  const [scan, setScan] = useState<BleScanResult[]>([]);
+  const [link, setLink] = useState<RfcommLink | null>(null);
+  const [linkUuid, setLinkUuid] = useState('');
+  const [raw, setRaw] = useState('');
+  const [frame, setFrame] = useState<'raw' | 'oppo' | 'soundcore'>('raw');
+  const [cmd, setCmd] = useState('0106');
+
+  useEffect(() => setUuids(dev?.uuids ?? []), [dev]);
+
+  const run = async (label: string, fn: () => Promise<void>) => {
+    setBusy(label);
+    try {
+      await releaseDevice();
+      await fn();
+    } catch (e) {
+      log('err', 'lab', e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const send = async () => {
+    if (!link) return;
+    try {
+      const body = fromHex(raw);
+      let bytes = body;
+      if (frame === 'oppo') bytes = oppo.encode(parseInt(cmd, 16), 0x10, body);
+      if (frame === 'soundcore') {
+        const c = fromHex(cmd.padStart(4, '0'));
+        bytes = sc.encode(c[0], c[1], body);
+      }
+      await link.write(bytes);
+    } catch (e) {
+      log('err', 'lab', e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const services = [...new Set([...uuids.map((u) => u.toLowerCase()), oppo.OPPO_UUID, '00001101-0000-1000-8000-00805f9b34fb'])];
+
   return (
-    <button 
-      type="button"
-      aria-pressed={playing}
-      onClick={onClick}
-      className={`flex flex-col items-center justify-center gap-4 p-6 rounded-3xl transition-all border ${
-        playing 
-          ? 'bg-[#00FFD1]/20 border-[#00FFD1] text-[#00FFD1] shadow-[0_0_20px_rgba(0,255,209,0.2)]' 
-          : 'bg-white/5 border-white/5 text-slate-400 hover:bg-white/10'
-      }`}
-    >
-      <BellRing className={`w-8 h-8 ${playing ? 'animate-bounce' : ''}`} />
-      <span className="text-[10px] font-bold uppercase tracking-[0.2em]">{playing ? 'Playing...' : label}</span>
-    </button>
+    <div className="space-y-5">
+      <Card title="Protocol lab">
+        <p className="text-[11px] text-slate-400 leading-relaxed mb-3">
+          For devices with no known protocol (JBL, boAt, soundbars). Each test only asks the device questions and logs the answers. Copy the log and
+          share it so support for your device can be added. Running a test pauses the Controls screen's link.
+        </p>
+        <label className="block text-[11px] text-slate-500 mb-1" htmlFor="lab-dev">
+          Device
+        </label>
+        <select id="lab-dev" value={addr} onChange={(e) => setAddr(e.target.value)} className="w-full bg-black/40 border border-white/10 rounded-xl p-2 text-sm">
+          {devices.map((d) => (
+            <option key={d.address} value={d.address}>
+              {(d.alias || d.name || d.address) + (d.connected ? ' (connected)' : '')}
+            </option>
+          ))}
+        </select>
+        <div className="flex flex-wrap gap-2 mt-3">
+          <Btn small disabled={!!busy || !dev} onClick={() => run('sdp', async () => setUuids(await refreshUuids(dev!.address, dev!.uuids)))}>
+            Read services
+          </Btn>
+          <Btn
+            small
+            disabled={!!busy || !dev}
+            onClick={() =>
+              run('probe', async () => {
+                setResults([]);
+                const u = await refreshUuids(dev!.address, dev!.uuids);
+                setUuids(u);
+                await probeRfcomm(dev!, u, (r) => setResults((x) => [...x, r]));
+              })
+            }
+          >
+            Auto-probe links
+          </Btn>
+          <Btn
+            small
+            disabled={!!busy || !dev}
+            onClick={() =>
+              run('ch', async () => {
+                setResults([]);
+                await probeChannels(dev!, 1, 30, (r) => setResults((x) => [...x, r]));
+              })
+            }
+          >
+            Try channels 1–30
+          </Btn>
+          <Btn
+            small
+            disabled={!!busy || !dev}
+            onClick={() =>
+              run('gatt', async () => {
+                ensureGattLog();
+                await dumpGatt(dev!.address);
+              })
+            }
+          >
+            BLE services
+          </Btn>
+          <Btn
+            small
+            disabled={!!busy}
+            onClick={() =>
+              run('scan', async () => {
+                setScan([]);
+                const h = await Bridge.addListener('bleScanResult', (r) => setScan((x) => (x.some((y) => y.address === r.address) ? x : [...x, r])));
+                await Bridge.bleScan({ durationMs: 8000 });
+                await new Promise((r) => setTimeout(r, 8200));
+                await h.remove();
+              })
+            }
+          >
+            BLE scan
+          </Btn>
+        </div>
+        {busy && <p className="text-[11px] text-[#00FFD1] mt-2">Working…</p>}
+        <p className="text-[10px] text-slate-500 mt-2">"Try channels" opens raw channels with no service record and can briefly drop call audio.</p>
+      </Card>
+
+      {uuids.length > 0 && (
+        <Card title="Services (SDP)">
+          <ul className="space-y-1">
+            {uuids.map((u) => (
+              <li key={u} className="text-[11px] font-mono text-slate-300 flex justify-between gap-2">
+                <span className="break-all">{u}</span>
+                <span className="text-slate-500 shrink-0">{uuidLabel(u)}</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {results.length > 0 && (
+        <Card title="Probe results">
+          <ul className="space-y-2">
+            {results.map((r, i) => (
+              <li key={i} className="text-[11px]">
+                <span className={r.opened ? 'text-emerald-300' : 'text-slate-500'}>{r.opened ? '● ' : '○ '}</span>
+                <span className="text-slate-200">{r.target}</span>
+                <span className="block text-slate-500 ml-4 break-all">{r.note}</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {scan.length > 0 && (
+        <Card title="BLE scan">
+          <ul className="space-y-1">
+            {[...scan]
+              .sort((a, b) => b.rssi - a.rssi)
+              .map((r) => (
+                <li key={r.address} className="text-[11px] text-slate-300">
+                  {r.name || '(no name)'}{' '}
+                  <span className="text-slate-500">
+                    {r.address} {r.rssi} dBm {Object.keys(r.manufacturer).map((k) => `mfr ${k}`).join(' ')}
+                  </span>
+                </li>
+              ))}
+          </ul>
+        </Card>
+      )}
+
+      <Card title="Console">
+        <div className="flex gap-2">
+          <select aria-label="Service" value={linkUuid} onChange={(e) => setLinkUuid(e.target.value)} className="flex-1 bg-black/40 border border-white/10 rounded-xl p-2 text-xs">
+            <option value="">Pick a service…</option>
+            {services.map((u) => (
+              <option key={u} value={u}>{`${uuidLabel(u)} ${u.slice(0, 8)}`}</option>
+            ))}
+          </select>
+          {link ? (
+            <Btn
+              small
+              onClick={() => {
+                void link.close();
+                setLink(null);
+              }}
+            >
+              Close
+            </Btn>
+          ) : (
+            <Btn
+              small
+              disabled={!linkUuid || !dev || !!busy}
+              onClick={() =>
+                run('open', async () => {
+                  const l = await RfcommLink.open(dev!.address, [{ uuid: linkUuid, secure: true }, { uuid: linkUuid, secure: false }], 'console');
+                  l.onClose(() => setLink(null));
+                  setLink(l);
+                })
+              }
+            >
+              Open
+            </Btn>
+          )}
+        </div>
+        <div className="flex gap-2 mt-2">
+          {(['raw', 'oppo', 'soundcore'] as const).map((f) => (
+            <Btn small key={f} active={frame === f} onClick={() => setFrame(f)}>
+              {f === 'raw' ? 'Raw bytes' : f === 'oppo' ? 'realme frame' : 'Soundcore frame'}
+            </Btn>
+          ))}
+        </div>
+        <div className="flex gap-2 mt-2">
+          {frame !== 'raw' && (
+            <input aria-label="Command" value={cmd} onChange={(e) => setCmd(e.target.value)} className="w-20 bg-black/40 border border-white/10 rounded-xl p-2 text-xs font-mono" placeholder="cmd" />
+          )}
+          <input
+            aria-label="Bytes"
+            value={raw}
+            onChange={(e) => setRaw(e.target.value)}
+            className="flex-1 min-w-0 bg-black/40 border border-white/10 rounded-xl p-2 text-xs font-mono"
+            placeholder={frame === 'raw' ? 'hex, e.g. aa 07 00 00 06 01 f0 00 00' : 'payload hex (may be empty)'}
+          />
+          <Btn small disabled={!link} onClick={() => void send()}>
+            <Send className="w-3 h-3" />
+          </Btn>
+        </div>
+        <p className="text-[10px] text-slate-500 mt-2">
+          {frame === 'oppo' ? 'realme frame: command like 0106 (battery), 010C (noise mode), 0105 (firmware). ' : ''}
+          {frame === 'soundcore' ? 'Soundcore frame: command like 0101 (state), 0103 (battery). ' : ''}
+          Bytes you type are sent as they are. Stick to queries you understand; Budslink has no firmware-update commands.
+        </p>
+      </Card>
+
+      <Card
+        title={`Log (${lines.length})`}
+        right={
+          <div className="flex gap-2">
+            <Btn small onClick={() => void navigator.clipboard?.writeText(logText())}>
+              <span className="flex items-center gap-1">
+                <Copy className="w-3 h-3" /> Copy
+              </span>
+            </Btn>
+            <Btn small onClick={clearLog}>
+              <Trash2 className="w-3 h-3" />
+            </Btn>
+          </div>
+        }
+      >
+        <pre className="text-[10px] leading-snug font-mono text-slate-300 max-h-80 overflow-auto whitespace-pre-wrap break-all">
+          {lines
+            .slice(-300)
+            .map((l) => `${new Date(l.t).toTimeString().slice(0, 8)} ${l.dir} [${l.src}] ${l.text}`)
+            .join('\n') || 'Nothing yet.'}
+        </pre>
+      </Card>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ app
+
+type Tab = 'devices' | 'device' | 'lab';
+
+export default function App() {
+  const native = useMemo(isNative, []);
+  const [tab, setTab] = useState<Tab>(native ? 'devices' : 'device');
+  const [ready, setReady] = useState<'checking' | 'ok' | 'no-permission' | 'off' | 'none'>(native ? 'checking' : 'ok');
+  const [devices, setDevices] = useState<BondedDevice[]>([]);
+  const [ctrl, setCtrl] = useState<DeviceController | null>(null);
+  const [state, setState] = useState<DeviceState | null>(native ? null : DEMO);
+
+  const check = useCallback(async () => {
+    try {
+      const s = await Bridge.status();
+      if (!s.available) return setReady('none');
+      if (!s.permission) return setReady('no-permission');
+      if (!s.enabled) return setReady('off');
+      setReady('ok');
+      const r = await Bridge.bonded();
+      setDevices(r.devices);
+    } catch (e) {
+      log('err', 'app', e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!native) return;
+    void check();
+    const hs = [Bridge.addListener('adapter', () => void check()), Bridge.addListener('acl', () => void check())];
+    return () => hs.forEach((h) => void h.then((x) => x.remove()));
+  }, [native, check]);
+
+  useEffect(() => (ctrl ? ctrl.subscribe(setState) : undefined), [ctrl]);
+
+  const release = useCallback(async () => {
+    if (ctrl) {
+      await ctrl.dispose();
+      setCtrl(null);
+      setState((s) => s && { ...s, status: 'closed', message: 'Paused for the Lab. Open the device again from Devices.' });
+    }
+  }, [ctrl]);
+
+  const open = async (d: BondedDevice) => {
+    await release();
+    const c = new DeviceController(d);
+    setCtrl(c);
+    setTab('device');
+    void c.connect();
+  };
+
+  const guard = (p: Promise<void>) => void p.catch((e) => log('err', 'ui', e instanceof Error ? e.message : String(e)));
+  const actions: Actions =
+    native && ctrl
+      ? {
+          setNoise: (id) => guard(ctrl.setNoise(id)),
+          setGame: (on) => guard(ctrl.setGame(on)),
+          setEq: (id) => guard(ctrl.setEq(id)),
+          find: (on) => guard(ctrl.find(on)),
+          refresh: () => guard(ctrl.refresh()),
+          openApp: (pkg) => guard(Bridge.openAppInfo({ package: pkg }).then(() => undefined)),
+        }
+      : {
+          setNoise: (id) => setState((s) => s && { ...s, noise: id }),
+          setGame: (on) => setState((s) => s && { ...s, game: on }),
+          setEq: (id) => setState((s) => s && { ...s, eq: id }),
+          find: (on) => setState((s) => s && { ...s, finding: on }),
+          refresh: () => undefined,
+          openApp: () => undefined,
+        };
+
+  return (
+    <div className="min-h-screen bg-[#05070A] text-slate-100 font-sans relative overflow-x-hidden">
+      <div className="fixed inset-0 bg-[radial-gradient(circle_at_50%_30%,_#0F2027_0%,_#05070A_70%)] pointer-events-none z-0" />
+      <div className="max-w-xl mx-auto min-h-screen flex flex-col relative z-10 px-5 pb-28">
+        <header className="pt-8 pb-5 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            {tab === 'device' && native && (
+              <button type="button" aria-label="Back to devices" onClick={() => setTab('devices')} className="p-2 bg-white/5 rounded-full border border-white/10">
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            )}
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-white">
+                BUDS<span className="text-[#00FFD1]">LINK</span>
+              </h1>
+              <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500 font-bold">Universal audio controller</p>
+            </div>
+          </div>
+          {ready === 'ok' ? <Bluetooth className="w-5 h-5 text-[#00FFD1]" /> : <BluetoothOff className="w-5 h-5 text-slate-500" />}
+        </header>
+
+        <main className="flex-1 space-y-4">
+          {native && ready === 'no-permission' && (
+            <Card title="Bluetooth permission">
+              <p className="text-sm text-slate-300 mb-4">
+                Budslink needs the Nearby devices permission to talk to your buds and speakers. On Android 12 and newer it does not ask for location.
+              </p>
+              <Btn
+                active
+                onClick={async () => {
+                  await Bridge.requestBluetooth();
+                  void check();
+                }}
+              >
+                Allow Bluetooth
+              </Btn>
+            </Card>
+          )}
+          {native && ready === 'off' && (
+            <Card title="Bluetooth is off">
+              <Btn active onClick={() => void Bridge.openBluetoothSettings()}>
+                Open Bluetooth settings
+              </Btn>
+            </Card>
+          )}
+          {native && ready === 'none' && <Card title="No Bluetooth">This phone has no Bluetooth adapter.</Card>}
+          {!native && <p className="text-[11px] text-amber-300">This is the web preview with sample data. Install the Android app for real Bluetooth.</p>}
+
+          {ready === 'ok' && tab === 'devices' && <DeviceList devices={devices} onOpen={(d) => void open(d)} onReload={() => void check()} />}
+          {ready === 'ok' && tab === 'device' && state && <DevicePanel s={state} a={actions} />}
+          {ready === 'ok' && tab === 'device' && !state && <p className="text-sm text-slate-500">Pick a device on the Devices tab.</p>}
+          {ready === 'ok' && tab === 'lab' && (native ? <Lab devices={devices} releaseDevice={release} /> : <p className="text-sm text-slate-500">The lab needs the Android app.</p>)}
+        </main>
+      </div>
+
+      <nav className="fixed bottom-0 inset-x-0 z-20 bg-[#05070A]/90 backdrop-blur-xl border-t border-white/10">
+        <div className="max-w-xl mx-auto flex justify-around py-3">
+          {(
+            [
+              ['devices', 'Devices', Bluetooth],
+              ['device', 'Controls', Sliders],
+              ['lab', 'Lab', FlaskConical],
+            ] as [Tab, string, any][]
+          ).map(([t, label, Icon]) => (
+            <button
+              type="button"
+              key={t}
+              onClick={() => setTab(t)}
+              aria-current={tab === t ? 'page' : undefined}
+              className={`flex flex-col items-center gap-1 text-[10px] font-bold uppercase tracking-wider ${tab === t ? 'text-[#00FFD1]' : 'text-slate-500'}`}
+            >
+              <Icon className="w-5 h-5" />
+              {label}
+            </button>
+          ))}
+        </div>
+      </nav>
+    </div>
   );
 }
