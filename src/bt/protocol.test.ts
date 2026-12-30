@@ -90,3 +90,33 @@ test('brand detection', () => {
   assert.equal(detect('boAt Airdopes 141', []).brand, 'boat');
   assert.equal(detect('Speaker X', ['0000079a-d102-11e1-9b23-00025b00a5a5']).protocol, 'oppo');
 });
+
+test('captures from a real realme Buds Air 7 (fw 1.1.0.66)', () => {
+  const log = [
+    'aa 0f 00 00 00 81 03 08 00 00 bf 0f 5a e6 65 9c 40',
+    'aa 0b 00 00 03 81 04 04 00 00 12 48 06',
+    'aa 0f 00 00 04 02 0f 08 00 01 03 01 64 02 64 03 32',
+    'aa 0f 00 00 04 02 10 08 00 02 03 01 00 02 03 03 04',
+    'aa 11 00 00 0d 81 07 0a 00 00 04 06 00 04 01 11 01 00 00',
+    'aa 0b 00 00 0c 81 08 04 00 00 01 01 08',
+    'aa 0b 00 00 04 02 22 04 00 03 01 01 20 aa 0b 00 00 04 02 22 04 00 03 04 01 04',
+    'aa 09 00 00 04 02 24 02 00 05 01',
+    'aa 08 00 00 04 84 0c 01 00 00',
+    'aa 09 00 00 0f 81 0a 02 00 00 01',
+  ].join(' ');
+  const ev = decodeAll(log);
+  const kinds = ev.map((e) => e && e.kind);
+  assert.deepEqual(kinds, ['capabilities', 'product', 'battery', 'wear', 'features', 'anc', 'anc', 'smart', 'game', 'ack', 'eq']);
+  const model = oppo.findOppoModel('realme Buds Air7', '064812');
+  assert.equal((ev[1] as any).id, '064812');
+  assert.deepEqual((ev[2] as any).cells.map((c: any) => c.level), [100, 100, 50]);
+  assert.deepEqual((ev[3] as any).parts.map((p: any) => [p.part, p.inEar, p.outOfCase]), [[1, false, false], [2, true, true], [3, false, false]]);
+  assert.equal((ev[4] as any).values[6], 0);
+  assert.equal(oppo.modeFromMask(model, (ev[5] as any).mask)?.id, 'anc-max');
+  assert.equal(oppo.modeFromMask(model, (ev[6] as any).mask)?.id, 'anc-smart');
+  assert.equal(oppo.smartLevelLabel(model, (ev[7] as any).mask), 'Mild');
+  assert.deepEqual(ev[8], { kind: 'game', on: true });
+  assert.equal(oppo.usesMainGameFeature((ev[0] as any).bits), false);
+  const fw = decodeAll('aa 64 00 00 05 81 09 5d 00 00 09 ' + Array.from(new TextEncoder().encode('1,1,111,1,2,1.1.0.66,1,3,1.1.0.66,2,1,111,2,2,1.1.0.66,2,3,1.1.0.66,3,1,111,3,2,088,3,3,088')).map((b) => b.toString(16).padStart(2, '0')).join(' '));
+  assert.deepEqual(fw[0], { kind: 'firmware', version: '1.1.0.66' });
+});

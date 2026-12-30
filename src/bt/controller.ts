@@ -37,7 +37,9 @@ export interface DeviceState {
   left: Cell | null;
   right: Cell | null;
   case: Cell | null;
+  wear: { left: string | null; right: string | null };
   noiseModes: Control[];
+  smartLevel: string | null; // the level Smart ANC picked by itself
   noise: string | null;
   gameSupported: boolean;
   game: boolean | null;
@@ -62,6 +64,7 @@ export class DeviceController {
   private oppoRx = new oppo.Reassembler();
   private scRx = new sc.ScReassembler();
   private disposed = false;
+  private reconnects = 0;
 
   constructor(private dev: BondedDevice) {
     const detection = detect(dev.name || dev.alias || '', dev.uuids);
@@ -80,7 +83,9 @@ export class DeviceController {
       left: null,
       right: null,
       case: null,
+      wear: { left: null, right: null },
       noiseModes: [],
+      smartLevel: null,
       noise: null,
       gameSupported: false,
       game: null,
@@ -116,14 +121,15 @@ export class DeviceController {
 
     const proto = this.state.detection.protocol;
     try {
-      if (proto === 'oppo') await this.connectOppo();
-      else if (proto === 'soundcore') await this.connectSoundcore();
+      if (proto === 'oppo') await this.withRetries(() => this.connectOppo());
+      else if (proto === 'soundcore') await this.withRetries(() => this.connectSoundcore());
       else await this.connectGeneric();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       log('err', 'connect', msg);
       // Fall back to what Android knows, so the user still sees the device and its battery.
       await this.connectGeneric(true);
+      if (this.disposed) return;
       const apps = this.state.vendorApps.map((a) => a.name).join(' or ');
       this.set({
         status: 'limited',
@@ -132,6 +138,50 @@ export class DeviceController {
           (apps ? `, and force-stop ${apps}, which can hold the link.` : '.'),
       });
     }
+  }
+
+  /**
+   * The first socket often fails right after the vendor app lets go of the link, or while Android is
+   * still setting up audio. Try a few rounds with growing pauses before giving up.
+   */
+  private async withRetries(open: () => Promise<void>) {
+    const waits = [0, 1500, 3000, 5000];
+    let last: unknown;
+    for (let i = 0; i < waits.length; i++) {
+      if (this.disposed) return;
+      if (waits[i]) {
+        this.set({ message: `Connecting… try ${i + 1} of ${waits.length}` });
+        await sleep(waits[i]);
+      }
+      try {
+        await open();
+        return;
+      } catch (e) {
+        last = e;
+        log('sys', 'connect', `try ${i + 1} failed`);
+      }
+    }
+    throw last;
+  }
+
+  /** Called when an open link drops by itself: reconnect a few times, as the buds come back from the case. */
+  private onLinkLost(reason: string) {
+    this.link = null;
+    if (this.disposed) return;
+    if (this.reconnects >= 3) {
+      this.set({ status: 'closed', message: `Link closed: ${reason}. Tap Refresh to connect again.` });
+      return;
+    }
+    this.reconnects++;
+    this.set({ status: 'connecting', message: `Link dropped (${reason}). Reconnecting…` });
+    this.timers.forEach(clearInterval);
+    this.timers = [];
+    setTimeout(() => {
+      if (this.disposed) return;
+      const proto = this.state.detection.protocol;
+      const go = proto === 'oppo' ? () => this.connectOppo() : () => this.connectSoundcore();
+      this.withRetries(go).catch((e) => this.set({ status: 'closed', message: `Couldn't reconnect: ${short(e instanceof Error ? e.message : String(e))}. Tap Refresh to try again.` }));
+    }, 2000);
   }
 
   private async connectGeneric(fallback = false) {
@@ -148,7 +198,8 @@ export class DeviceController {
           : 'No brand protocol is known for this device. Battery comes from Android when the device reports it.';
       this.set({ status: 'limited', message: why });
     }
-    if (this.dev.type === 'le' || this.dev.type === 'dual') void this.tryBleBattery();
+    // Buds with a brand protocol keep their BLE side on another address, so only plain devices try it.
+    if (this.state.detection.protocol === 'none' && (this.dev.type === 'le' || this.dev.type === 'dual')) void this.tryBleBattery();
   }
 
   /** Reads the standard BLE Battery Service, if the device has one on the same address. */
@@ -180,11 +231,16 @@ export class DeviceController {
       { uuid: oppo.OPPO_UUID_ALT, secure: false },
     ];
     const link = await RfcommLink.open(this.dev.address, attempts, 'oppo');
+    if (this.disposed) {
+      await link.close();
+      return;
+    }
     this.link = link;
-    this.oppoModel = oppo.findOppoModel(this.state.name);
+    this.oppoRx = new oppo.Reassembler();
+    if (!this.oppoModel) this.oppoModel = oppo.findOppoModel(this.state.name);
     this.applyOppoModel();
     this.unsub.push(link.onData((b) => this.onOppoData(b)));
-    this.unsub.push(link.onClose((r) => this.set({ status: 'closed', message: `Link closed: ${r}` })));
+    this.unsub.push(link.onClose((r) => this.onLinkLost(r)));
     this.set({ status: 'connected', message: 'Connected', canFind: true });
 
     const send = (b: Uint8Array) => link.write(b).catch((e) => log('err', 'oppo', String(e)));
@@ -205,6 +261,7 @@ export class DeviceController {
       await send(b);
       await sleep(180);
     }
+    this.reconnects = 0;
     this.timers.push(setInterval(() => link.open && send(oppo.req.battery()), 30000));
   }
 
@@ -226,7 +283,9 @@ export class DeviceController {
         case 'battery': {
           const p: Partial<DeviceState> = {};
           for (const c of ev.cells) {
-            const cell = { level: c.level, charging: c.charging };
+            // A bud in a closed case (or the case itself) can report "unknown"; keep the last reading.
+            const prev = c.part === 1 ? this.state.left : c.part === 2 ? this.state.right : this.state.case;
+            const cell = { level: c.level ?? prev?.level ?? null, charging: c.level === null ? prev?.charging ?? false : c.charging };
             if (c.part === 1) p.left = cell;
             else if (c.part === 2) p.right = cell;
             else p.case = cell;
@@ -248,8 +307,19 @@ export class DeviceController {
           if (mode) {
             if (mode.id === 'unknown' && !this.state.noiseModes.some((n) => n.id === `slot-${mode.slot}`))
               this.set({ noiseModes: [...this.state.noiseModes, { id: `slot-${mode.slot}`, label: mode.label }] });
-            this.set({ noise: mode.id === 'unknown' ? `slot-${mode.slot}` : mode.id });
+            this.set({ noise: mode.id === 'unknown' ? `slot-${mode.slot}` : mode.id, smartLevel: mode.id === 'anc-smart' ? this.state.smartLevel : null });
           }
+          break;
+        }
+        case 'smart':
+          if (this.oppoModel) this.set({ smartLevel: oppo.smartLevelLabel(this.oppoModel, ev.mask) });
+          break;
+        case 'game':
+          this.set({ gameSupported: true, game: ev.on });
+          break;
+        case 'wear': {
+          const label = (p?: { inEar: boolean; outOfCase: boolean }) => (!p ? null : p.inEar ? 'In ear' : p.outOfCase ? 'Out of case' : 'In case');
+          this.set({ wear: { left: label(ev.parts.find((x) => x.part === 1)), right: label(ev.parts.find((x) => x.part === 2)) } });
           break;
         }
         case 'features': {
@@ -290,9 +360,14 @@ export class DeviceController {
       { uuid: spp, secure: false },
     ];
     const link = await RfcommLink.open(this.dev.address, attempts, 'soundcore');
+    if (this.disposed) {
+      await link.close();
+      return;
+    }
     this.link = link;
+    this.scRx = new sc.ScReassembler();
     this.unsub.push(link.onData((b) => this.onScData(b)));
-    this.unsub.push(link.onClose((r) => this.set({ status: 'closed', message: `Link closed: ${r}` })));
+    this.unsub.push(link.onClose((r) => this.onLinkLost(r)));
     this.set({
       status: 'connected',
       message: 'Connected. Soundcore models differ, so noise control is experimental: watch the Lab log if a mode does nothing.',
@@ -376,6 +451,15 @@ export class DeviceController {
   }
 
   async refresh() {
+    if (!this.link?.open && this.state.detection.protocol !== 'none' && this.state.status !== 'connecting') {
+      this.reconnects = 0;
+      this.set({ status: 'connecting', message: 'Connecting…' });
+      const go = this.state.detection.protocol === 'oppo' ? () => this.connectOppo() : () => this.connectSoundcore();
+      await this.withRetries(go).catch((e) =>
+        this.set({ status: 'limited', message: `Couldn't open the control link (${short(e instanceof Error ? e.message : String(e))}).` }),
+      );
+      return;
+    }
     if (this.link?.open) {
       if (this.state.detection.protocol === 'oppo') {
         await this.link.write(oppo.req.battery());
@@ -398,7 +482,9 @@ export class DeviceController {
     this.disposed = true;
     this.timers.forEach(clearInterval);
     this.unsub.forEach((f) => f());
-    await this.link?.close();
+    const l = this.link;
+    this.link = null;
+    await l?.close();
   }
 }
 

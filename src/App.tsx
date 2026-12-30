@@ -64,7 +64,7 @@ const Pill = ({ children, tone = 'slate' }: { children: React.ReactNode; tone?: 
   return <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${c}`}>{children}</span>;
 };
 
-function BatteryTile({ label, cell }: { label: string; cell: Cell | null }) {
+function BatteryTile({ label, cell, sub }: { label: string; cell: Cell | null; sub?: string | null }) {
   const v = cell?.level ?? null;
   return (
     <div className="flex-1 p-3 bg-black/20 rounded-2xl border border-white/10 flex flex-col gap-2 min-w-[5.5rem]">
@@ -76,6 +76,7 @@ function BatteryTile({ label, cell }: { label: string; cell: Cell | null }) {
       <div className="h-1 bg-zinc-800 rounded-full overflow-hidden">
         <motion.div initial={{ width: 0 }} animate={{ width: `${v ?? 0}%` }} className={`h-full ${v !== null && v < 20 ? 'bg-red-500' : 'bg-emerald-500'}`} />
       </div>
+      {sub && <span className="text-[10px] text-slate-500">{sub}</span>}
     </div>
   );
 }
@@ -185,8 +186,8 @@ function DevicePanel({ s, a }: { s: DeviceState; a: Actions }) {
           </div>
         ) : (
           <div className="flex gap-3">
-            {s.left && <BatteryTile label="Left" cell={s.left} />}
-            {s.right && <BatteryTile label="Right" cell={s.right} />}
+            {s.left && <BatteryTile label="Left" cell={s.left} sub={s.wear.left} />}
+            {s.right && <BatteryTile label="Right" cell={s.right} sub={s.wear.right} />}
             <BatteryTile label="Case" cell={s.case} />
           </div>
         )}
@@ -211,6 +212,7 @@ function DevicePanel({ s, a }: { s: DeviceState; a: Actions }) {
               );
             })}
           </div>
+          {s.noise === 'anc-smart' && s.smartLevel && <p className="text-[11px] text-slate-500 mt-3">Smart ANC is using: {s.smartLevel}</p>}
         </Card>
       )}
 
@@ -273,6 +275,8 @@ const DEMO: DeviceState = {
   left: { level: 80, charging: false },
   right: { level: 75, charging: false },
   case: { level: 60, charging: true },
+  wear: { left: 'In ear', right: 'In ear' },
+  smartLevel: null,
   noiseModes: AIR7.noise.map((n) => ({ id: n.id, label: n.label })),
   noise: 'anc-max',
   gameSupported: true,
@@ -290,7 +294,7 @@ const DEMO: DeviceState = {
 const AUDIO_CLASS = 0x0400;
 const isAudio = (d: BondedDevice) => d.majorClass === AUDIO_CLASS || detect(d.name, d.uuids).protocol !== 'none';
 
-function DeviceList({ devices, onOpen, onReload }: { devices: BondedDevice[]; onOpen: (d: BondedDevice) => void; onReload: () => void }) {
+function DeviceList({ devices, onOpen, onReload, locked }: { devices: BondedDevice[]; onOpen: (d: BondedDevice) => void; onReload: () => void; locked: boolean }) {
   const sorted = [...devices].sort(
     (a, b) => Number(!!b.connected) - Number(!!a.connected) || Number(isAudio(b)) - Number(isAudio(a)) || (a.name || '').localeCompare(b.name || ''),
   );
@@ -305,6 +309,7 @@ function DeviceList({ devices, onOpen, onReload }: { devices: BondedDevice[]; on
           </Btn>
         </div>
       </div>
+      {locked && <p className="text-[11px] text-amber-300">A Lab test is running. Wait for it to finish before opening a device.</p>}
       {sorted.length === 0 && <p className="text-sm text-slate-500">No paired devices found.</p>}
       {sorted.map((d) => {
         const det = detect(d.name, d.uuids);
@@ -313,8 +318,9 @@ function DeviceList({ devices, onOpen, onReload }: { devices: BondedDevice[]; on
           <button
             type="button"
             key={d.address}
+            disabled={locked}
             onClick={() => onOpen(d)}
-            className="w-full flex items-center justify-between p-4 bg-white/5 rounded-2xl border border-white/10 text-left hover:bg-white/10"
+            className="w-full flex items-center justify-between p-4 bg-white/5 rounded-2xl border border-white/10 text-left hover:bg-white/10 disabled:opacity-50"
           >
             <span className="flex items-center gap-3">
               <Icon className={`w-6 h-6 ${d.connected ? 'text-[#00FFD1]' : 'text-slate-500'}`} />
@@ -342,7 +348,7 @@ function useLog() {
   return getLog();
 }
 
-function Lab({ devices, releaseDevice }: { devices: BondedDevice[]; releaseDevice: () => Promise<void> }) {
+function Lab({ devices, releaseDevice, onBusy }: { devices: BondedDevice[]; releaseDevice: () => Promise<void>; onBusy: (b: boolean) => void }) {
   const lines = useLog();
   const [addr, setAddr] = useState(devices.find((d) => d.connected)?.address ?? devices[0]?.address ?? '');
   const dev = devices.find((d) => d.address === addr);
@@ -358,10 +364,19 @@ function Lab({ devices, releaseDevice }: { devices: BondedDevice[]; releaseDevic
 
   useEffect(() => setUuids(dev?.uuids ?? []), [dev]);
 
+  useEffect(() => onBusy(!!busy || !!link), [busy, link, onBusy]);
+  useEffect(() => () => onBusy(false), [onBusy]);
+  // Leaving the Lab closes its console link, so it can't hold the buds' only control channel.
+  useEffect(() => () => void link?.close(), [link]);
+
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
     try {
       await releaseDevice();
+      if (link && label !== 'open') {
+        await link.close();
+        setLink(null);
+      }
       await fn();
     } catch (e) {
       log('err', 'lab', e instanceof Error ? e.message : String(e));
@@ -611,6 +626,7 @@ export default function App() {
   const [devices, setDevices] = useState<BondedDevice[]>([]);
   const [ctrl, setCtrl] = useState<DeviceController | null>(null);
   const [state, setState] = useState<DeviceState | null>(native ? null : DEMO);
+  const [labBusy, setLabBusy] = useState(false);
 
   const check = useCallback(async () => {
     try {
@@ -644,6 +660,7 @@ export default function App() {
   }, [ctrl]);
 
   const open = async (d: BondedDevice) => {
+    if (labBusy) return;
     await release();
     const c = new DeviceController(d);
     setCtrl(c);
@@ -719,10 +736,10 @@ export default function App() {
           {native && ready === 'none' && <Card title="No Bluetooth">This phone has no Bluetooth adapter.</Card>}
           {!native && <p className="text-[11px] text-amber-300">This is the web preview with sample data. Install the Android app for real Bluetooth.</p>}
 
-          {ready === 'ok' && tab === 'devices' && <DeviceList devices={devices} onOpen={(d) => void open(d)} onReload={() => void check()} />}
+          {ready === 'ok' && tab === 'devices' && <DeviceList devices={devices} onOpen={(d) => void open(d)} onReload={() => void check()} locked={labBusy} />}
           {ready === 'ok' && tab === 'device' && state && <DevicePanel s={state} a={actions} />}
           {ready === 'ok' && tab === 'device' && !state && <p className="text-sm text-slate-500">Pick a device on the Devices tab.</p>}
-          {ready === 'ok' && tab === 'lab' && (native ? <Lab devices={devices} releaseDevice={release} /> : <p className="text-sm text-slate-500">The lab needs the Android app.</p>)}
+          {ready === 'ok' && tab === 'lab' && (native ? <Lab devices={devices} releaseDevice={release} onBusy={setLabBusy} /> : <p className="text-sm text-slate-500">The lab needs the Android app.</p>)}
         </main>
       </div>
 

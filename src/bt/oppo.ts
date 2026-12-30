@@ -201,6 +201,8 @@ export interface BatteryCell {
 export type OppoEvent =
   | { kind: 'battery'; cells: BatteryCell[] }
   | { kind: 'anc'; mask: number }
+  | { kind: 'smart'; mask: number } // level Smart ANC picked by itself
+  | { kind: 'game'; on: boolean }
   | { kind: 'features'; values: Record<number, number> }
   | { kind: 'eq'; value: number }
   | { kind: 'product'; id: string }
@@ -235,6 +237,7 @@ function battery(p: Uint8Array): BatteryCell[] | null {
 function anc(d: Uint8Array): OppoEvent | null {
   if (d.length < 3) return null;
   if (d[0] === 1 && d[1] === 1) return { kind: 'anc', mask: leUint(d, 2, 4) };
+  if (d[0] === 4 && d[1] === 1) return { kind: 'smart', mask: leUint(d, 2, 4) };
   return null;
 }
 
@@ -294,6 +297,7 @@ export function decode(m: OppoMessage): OppoEvent | null {
           : null;
       }
       if (p[0] === 3) return anc(rest);
+      if (p[0] === 5 && rest.length) return { kind: 'game', on: rest[0] === 1 };
       return { kind: 'unknown', cmd: m.cmd, payload: p };
     }
     case Cmd.FEATURE_PUSH: {
@@ -380,6 +384,14 @@ export function findOppoModel(name: string, productId?: string | null): OppoMode
 }
 
 /** Reads the active noise mode from a slot mask; prefers the specific ANC level over plain "ANC". */
+/** Name of the ANC level that Smart ANC chose by itself (e.g. "Mild"). */
+export function smartLevelLabel(model: OppoModel, mask: number): string | null {
+  if (!mask) return null;
+  const slot = 31 - Math.clz32(mask & -mask);
+  const m = model.noise.find((n) => n.slot === slot && n.id.startsWith('anc-') && n.id !== 'anc-smart');
+  return m ? m.label.replace(/^ANC\s*/, '') : null;
+}
+
 export function modeFromMask(model: OppoModel, mask: number): NoiseMode | { id: 'unknown'; label: string; slot: number } | null {
   if (!mask) return null;
   const slot = 31 - Math.clz32(mask & -mask);
