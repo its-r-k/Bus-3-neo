@@ -38,6 +38,33 @@ interface BatteryState {
   case: number;
 }
 
+// --- Saved settings ---
+
+const STORAGE_KEY = 'budslink-settings-v1';
+
+interface SavedSettings {
+  ancMode: AncMode;
+  eqPreset: EqPreset;
+  isGameMode: boolean;
+  isForceAnc: boolean;
+}
+
+const DEFAULT_SETTINGS: SavedSettings = {
+  ancMode: 'normal',
+  eqPreset: 'balanced',
+  isGameMode: false,
+  isForceAnc: false,
+};
+
+function loadSettings(): SavedSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
 // --- Components ---
 
 const BatteryIndicator = ({ label, value, icon: Icon }: { label: string, value: number, icon: any }) => (
@@ -68,15 +95,17 @@ const AncButton = ({ mode, currentMode, onClick, label, icon: Icon, activeColor 
   const isActive = currentMode === mode;
   return (
     <button 
+      type="button"
+      aria-pressed={isActive}
       onClick={() => onClick(mode)}
-      className={`flex flex-col items-center justify-center gap-3 p-4 rounded-3xl transition-all duration-300 flex-1 border ${
+      className={`w-full flex flex-col items-center justify-center gap-3 p-4 rounded-3xl transition-all duration-300 flex-1 border focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#00FFD1] ${
         isActive 
           ? `bg-[${activeColor}] border-[${activeColor}] text-black shadow-[0_0_20px_rgba(0,255,209,0.3)]` 
           : 'bg-white/5 border-white/5 text-slate-400 hover:bg-white/10'
       }`}
       style={isActive ? { backgroundColor: activeColor, borderColor: activeColor } : {}}
     >
-      <Icon className={`w-6 h-6 ${isActive ? 'text-black' : 'text-slate-300'}`} />
+      <Icon aria-hidden="true" className={`w-6 h-6 ${isActive ? 'text-black' : 'text-slate-300'}`} />
       <span className="text-[10px] uppercase font-bold tracking-tighter">{label}</span>
     </button>
   );
@@ -84,8 +113,11 @@ const AncButton = ({ mode, currentMode, onClick, label, icon: Icon, activeColor 
 
 const FeatureToggle = ({ label, sublabel, icon: Icon, active, onClick }: { label: string, sublabel?: string, icon: any, active: boolean, onClick: () => void }) => (
   <button 
+    type="button"
+    role="switch"
+    aria-checked={active}
     onClick={onClick}
-    className="flex items-center justify-between p-4 bg-white/5 rounded-2xl border border-white/10 w-full group hover:bg-white/10 transition-colors"
+    className="flex items-center justify-between p-4 bg-white/5 rounded-2xl border border-white/10 w-full group hover:bg-white/10 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#00FFD1]"
   >
     <div className="flex items-center gap-4 text-left">
       <div className={`p-2 rounded-xl transition-colors ${active ? 'bg-[#00FFD1]/20 text-[#00FFD1]' : 'bg-slate-800 text-slate-500'}`}>
@@ -107,15 +139,35 @@ const FeatureToggle = ({ label, sublabel, icon: Icon, active, onClick }: { label
 
 export default function App() {
   const [isConnected, setIsConnected] = useState(false);
-  const [ancMode, setAncMode] = useState<AncMode>('normal');
-  const [eqPreset, setEqPreset] = useState<EqPreset>('balanced');
-  const [battery, setBattery] = useState<BatteryState>({ left: 85, right: 82, case: 100 });
-  const [isGameMode, setIsGameMode] = useState(false);
-  const [isForceAnc, setIsForceAnc] = useState(false);
-  const [activeTab, setActiveTab] = useState<'home' | 'controls' | 'settings'>('home');
+  const [saved] = useState(loadSettings);
+  const [ancMode, setAncMode] = useState<AncMode>(saved.ancMode);
+  const [eqPreset, setEqPreset] = useState<EqPreset>(saved.eqPreset);
+  // Demo values: this build has no Bluetooth link to the buds yet.
+  const [battery] = useState<BatteryState>({ left: 85, right: 82, case: 100 });
+  const [isGameMode, setIsGameMode] = useState(saved.isGameMode);
+  const [isForceAnc, setIsForceAnc] = useState(saved.isForceAnc);
   const [isFindingBuds, setIsFindingBuds] = useState(false);
   const [playingSound, setPlayingSound] = useState<'none' | 'left' | 'right' | 'both'>('none');
   const [signalStrength, setSignalStrength] = useState(75);
+
+  // Remember the user's choices between visits.
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ancMode, eqPreset, isGameMode, isForceAnc }));
+    } catch {
+      /* storage may be blocked; settings then last for this visit only */
+    }
+  }, [ancMode, eqPreset, isGameMode, isForceAnc]);
+
+  // Close Find My Buds with the Escape key.
+  useEffect(() => {
+    if (!isFindingBuds) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setIsFindingBuds(false); setPlayingSound('none'); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isFindingBuds]);
 
   // Simulate connection
   useEffect(() => {
@@ -146,14 +198,16 @@ export default function App() {
         <header className="p-8 lg:px-12 lg:pt-10 flex items-center justify-between">
           <div className="flex flex-col">
             <h1 className="text-2xl font-bold tracking-tight text-white">REALME BUDS <span className="text-[#00FFD1]">NEO 3</span></h1>
-            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500 font-bold">Connected • Firmware v2.1.4</p>
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500 font-bold" aria-live="polite">
+              {isConnected ? 'Connected • Firmware v2.1.4' : 'Searching…'} <span className="ml-2 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 normal-case tracking-normal">Demo data</span>
+            </p>
           </div>
           <div className="flex items-center gap-4">
             <div className="hidden sm:flex px-4 py-2 bg-white/5 border border-white/10 rounded-full items-center gap-3">
               <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-[#00FFD1] animate-pulse shadow-[0_0_8px_#00FFD1]' : 'bg-red-500'}`} />
               <span className="text-[10px] font-bold tracking-wide">LIVE STATUS</span>
             </div>
-            <button className="p-2.5 bg-white/5 rounded-full border border-white/10 hover:bg-white/10 transition-all hover:scale-110">
+            <button type="button" aria-label={isConnected ? 'Bluetooth connected' : 'Bluetooth not connected'} className="p-2.5 bg-white/5 rounded-full border border-white/10 hover:bg-white/10 transition-all hover:scale-110">
               {isConnected ? <Bluetooth className="w-5 h-5 text-[#00FFD1]" /> : <BluetoothOff className="w-5 h-5 text-slate-500" />}
             </button>
           </div>
@@ -280,7 +334,7 @@ export default function App() {
                   <div className="w-px h-6 bg-white/10" />
                   <div className="flex items-center gap-3 text-[#00FFD1]">
                     <span className="text-[10px] font-bold tracking-widest">STATUS</span>
-                    <span className="text-sm font-semibold italic">Fully Charged</span>
+                    <span className="text-sm font-semibold italic">{battery.case >= 100 ? 'Fully Charged' : 'Charging'}</span>
                   </div>
                 </div>
               </div>
@@ -292,7 +346,9 @@ export default function App() {
                   <div className="grid grid-cols-2 gap-4">
                     {(['bass-boost', 'balanced', 'bright'] as EqPreset[]).map((preset) => (
                       <button
+                        type="button"
                         key={preset}
+                        aria-pressed={eqPreset === preset}
                         onClick={() => setEqPreset(preset)}
                         className={`p-5 rounded-2xl border text-center transition-all ${
                           eqPreset === preset 
@@ -303,7 +359,7 @@ export default function App() {
                         <p className="text-[10px] font-bold uppercase tracking-tight">{preset.replace('-', ' ')}</p>
                       </button>
                     ))}
-                    <button className="p-5 rounded-2xl bg-white/5 border border-white/5 text-slate-500 text-center opacity-50 cursor-not-allowed">
+                    <button type="button" disabled title="Coming soon" className="p-5 rounded-2xl bg-white/5 border border-white/5 text-slate-500 text-center opacity-50 cursor-not-allowed">
                       <p className="text-[10px] font-bold uppercase tracking-tight">Custom</p>
                     </button>
                   </div>
@@ -351,13 +407,16 @@ export default function App() {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Find My Buds"
             className="fixed inset-0 z-50 bg-[#05070A]/95 backdrop-blur-2xl flex flex-col pt-12 pb-8 px-8 lg:px-12"
           >
             <div className="flex justify-between items-center max-w-7xl mx-auto w-full">
                <h2 className="text-2xl font-bold tracking-tight text-white flex items-center gap-3">
                  <Radar className="text-[#00FFD1] w-8 h-8" /> Find My Buds
                </h2>
-               <button onClick={() => { setIsFindingBuds(false); setPlayingSound('none'); }} className="p-3 bg-white/5 rounded-full hover:bg-white/10 transition-colors">
+               <button type="button" aria-label="Close Find My Buds" autoFocus onClick={() => { setIsFindingBuds(false); setPlayingSound('none'); }} className="p-3 bg-white/5 rounded-full hover:bg-white/10 transition-colors">
                  <X className="w-6 h-6 text-slate-400" />
                </button>
             </div>
@@ -419,7 +478,7 @@ export default function App() {
 
 function NavButton({ icon: Icon, label, pulse = false, onClick }: { icon: any, label: string, pulse?: boolean, onClick?: () => void }) {
   return (
-    <button onClick={onClick} className="flex items-center gap-4 text-slate-400 hover:text-[#00FFD1] transition-all group cursor-pointer z-10 w-auto">
+    <button type="button" onClick={onClick} className="flex items-center gap-4 text-slate-400 hover:text-[#00FFD1] transition-all group cursor-pointer z-10 w-auto">
       <div className={`w-12 h-12 rounded-2xl bg-white/5 flex items-center justify-center border border-white/10 group-hover:bg-[#00FFD1]/10 group-hover:border-[#00FFD1]/30 transition-all ${pulse ? 'relative' : ''}`}>
         {pulse && <div className="absolute inset-0 bg-[#00FFD1]/20 rounded-2xl animate-ping" />}
         <Icon className="w-5 h-5 group-hover:scale-110 transition-transform" />
@@ -432,6 +491,8 @@ function NavButton({ icon: Icon, label, pulse = false, onClick }: { icon: any, l
 function FindBudButton({ label, side, playing, onClick }: { label: string, side: 'left' | 'right', playing: boolean, onClick: () => void }) {
   return (
     <button 
+      type="button"
+      aria-pressed={playing}
       onClick={onClick}
       className={`flex flex-col items-center justify-center gap-4 p-6 rounded-3xl transition-all border ${
         playing 
@@ -441,26 +502,6 @@ function FindBudButton({ label, side, playing, onClick }: { label: string, side:
     >
       <BellRing className={`w-8 h-8 ${playing ? 'animate-bounce' : ''}`} />
       <span className="text-[10px] font-bold uppercase tracking-[0.2em]">{playing ? 'Playing...' : label}</span>
-    </button>
-  );
-}
-
-function NavIcon({ active, onClick, icon: Icon, label }: { active: boolean, onClick: () => void, icon: any, label: string }) {
-  return (
-    <button 
-      onClick={onClick}
-      className={`flex flex-col items-center gap-1.5 transition-all duration-300 ${active ? 'text-emerald-400' : 'text-zinc-500'}`}
-    >
-      <div className={`p-2 rounded-xl transition-all ${active ? 'bg-emerald-500/10' : ''}`}>
-        <Icon className={`w-6 h-6 ${active ? 'stroke-[2.5px]' : 'stroke-[1.5px]'}`} />
-      </div>
-      <span className="text-[10px] font-bold uppercase tracking-wider">{label}</span>
-      {active && (
-        <motion.div 
-          layoutId="nav-dot"
-          className="w-1 h-1 bg-emerald-400 rounded-full"
-        />
-      )}
     </button>
   );
 }
